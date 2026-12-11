@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         四方世界 · 现场商议朗读桥接
 // @namespace    aistudio-tts-base
-// @version      0.5.28
+// @version      0.5.29
 // @license      Aladdin Free Public License v9
 // @description  连接正文楼层的朗读按钮，并将现场商议发言交给配套酒馆语音插件。
 // @match        https://play.four-cornered.world/*
@@ -828,11 +828,23 @@ function installMeetingBridge(page) {
     const style=doc.createElement('style');
     style.textContent=readingControlCss();
     doc.head.append(style);
-    let active, frame=0;
+    const roomSelector='iframe[title="酒馆插件"]';
+    const rememberedTurns=new WeakMap();
+    let active, observedDialog, frame=0;
     function mount(dialog,roll){
+        let connectedRoom,connectedDocument,waitingReplay;
         let client, current, first=true, lastSignature='', sequence=0, gesture=0, linePercent=50, stopped=false, rewriting=false, sawBusy=false,undoLength=0;
         const entries=new Map();
         const turnStarts=new Set();
+        const marks=rememberedTurns.get(roll);
+        if(marks){
+            const rows=councilRounds(roll).flatMap(group=>group.rows);
+            rows.forEach((row,i)=>{
+                const old=marks.get(row.element);
+                if(old && old.speaker===row.speaker && old.text===row.text)turnStarts.add(i);
+            });
+            rememberedTurns.delete(roll);
+        }
         const controls=doc.createElement('div');
         controls.className='aistudio-council-tts';
         controls.style.cssText='display:flex;gap:.5em;align-items:center;flex-wrap:wrap;font-size:.86em';
@@ -870,14 +882,18 @@ function installMeetingBridge(page) {
         function cancel(message='已停止。'){
             if(current?.manual)show(message);
             endManual();
-            client?.close();client=null;current=null;
+            client?.close();client=null;current=null;connectedRoom=null;connectedDocument=null;waitingReplay=null;
+        }
+        function roomChanged(){
+            return !!client && (!connectedRoom.isConnected || (connectedDocument && connectedDocument!==connectedRoom.contentDocument));
         }
         function connect(){
             if(client)return true;
-            const room=doc.querySelector('iframe[title="酒馆插件"]');
+            const room=doc.querySelector(roomSelector);
             if(!room){show('等待酒馆语音插件');return false;}
+            connectedRoom=room;
             client=openMeetingTTS(room,{readProfiles:(rows,path)=>councilSpeakerProfiles(room,rows,path),onStatus(state,message,options){
-                if(state==='ready'){linePercent=options.line||50;show('现场朗读已连接');}
+                if(state==='ready'){connectedDocument=room.contentDocument;linePercent=options.line||50;show('现场朗读已连接');}
                 else if(state==='extracting' && current?.id===options.roundId)show(message);
                 else if(state==='round-error' && current?.id===options.roundId){show(message);endManual();}
                 else if(state==='playing' && current?.id===options.roundId)show(current.whole?'正在播放整轮商议':'正在读 · '+current.rows[options.anchor].speaker);
@@ -909,11 +925,18 @@ function installMeetingBridge(page) {
             if(i>=0 && !current.triggered.has(i)){current.triggered.add(i);client.readAnchor(current.id,i);}
         }
         function submit(entry,manual=false,restore=false){
-            if(!connect()){if(manual)entry.note.textContent='等待酒馆语音插件';return false;}
+            if(!connect()){
+                if(manual){
+                    waitingReplay={entry,restore};
+                    if(entry.note.textContent!=='等待酒馆语音插件')entry.note.textContent='等待酒馆语音插件';
+                }
+                return false;
+            }
+            waitingReplay=null;
             const options=manual && entry.options || {wholeRound:mode.value==='round'};
             const follow=!manual && mode.value==='follow';
             entry.options=options;
-            current={id:'round-'+entry.number+'-'+(++sequence),entry,rows:entry.rows,manual,follow,whole:options.wholeRound,triggered:new Set()};
+            current={id:'round-'+entry.number+'-'+(++sequence),entry,rows:entry.rows,manual,restore,follow,whole:options.wholeRound,triggered:new Set()};
             if(manual){
                 entry.button.textContent='⏹';
                 entry.button.setAttribute('aria-label','停止第 '+entry.number+' 轮商议');
@@ -946,6 +969,13 @@ function installMeetingBridge(page) {
         }
         function refresh(force=false,restore=false){
             if(stopped)return;
+            if(roomChanged()){
+                // A replacement before the handshake never received its queued round.
+                const unsent=!connectedDocument && current;
+                cancel('语音插件已重启。');
+                if(unsent?.manual)waitingReplay={entry:unsent.entry,restore:unsent.restore};
+                else if(unsent)lastSignature='';
+            }
             const groups=councilRounds(roll,turnStarts),latest=groups.at(-1);
             const working=busy();
             for(const group of groups){
@@ -978,6 +1008,11 @@ function installMeetingBridge(page) {
             }
             for(const [number,entry] of entries)if(number>groups.length){entry.wrap.remove();entries.delete(number);}
             if(current && entries.get(current.entry.number)!==current.entry)cancel();
+            if(waitingReplay){
+                const {entry,restore}=waitingReplay;
+                if(entries.get(entry.number)===entry){submit(entry,true,restore);return;}
+                waitingReplay=null;
+            }
             const entry=latest && entries.get(latest.number);
             const signature=entry ? entry.number+'-'+entry.signature : '';
             if(undoLength){
@@ -1030,7 +1065,13 @@ function installMeetingBridge(page) {
         for(const name of inputs)roll.addEventListener(name,gestureStart,{capture:true,passive:true});
         roll.addEventListener('scroll',scroll,{passive:true});dialog.addEventListener('click',restart,true);
         refresh();
-        return {dialog,roll,refresh,dispose(){
+        return {dialog,roll,refresh,roomChanged,dispose(){
+            if(roll.isConnected && turnStarts.size){
+                const marks=new WeakMap();
+                const rows=councilRounds(roll).flatMap(group=>group.rows);
+                for(const i of turnStarts){const row=rows[i];if(row)marks.set(row.element,{speaker:row.speaker,text:row.text});}
+                rememberedTurns.set(roll,marks);
+            }
             stopped=true;cancel();controls.remove();dialog.removeEventListener('click',restart,true);
             for(const entry of entries.values())entry.wrap.remove();entries.clear();
             for(const control of roll.querySelectorAll('.aistudio-debug-button,.aistudio-debug-view'))control.remove();
@@ -1041,16 +1082,23 @@ function installMeetingBridge(page) {
     const visible=d=>d.isConnected && !d.closest('[hidden],[aria-hidden="true"]') && d.getClientRects().length>0;
     function sync(){
         frame=0;
-        const dialog=[...doc.querySelectorAll(selector)].find(visible),roll=dialog?.querySelector('.tk-roll');
+        const dialogs=[...doc.querySelectorAll(selector)],dialog=dialogs.find(visible),roll=dialog?.querySelector('.tk-roll');
+        observedDialog=dialog||dialogs[0];
         if(active && (active.dialog!==dialog||active.roll!==roll)){active.dispose();active=null;}
         if(dialog && roll){if(!active)active=mount(dialog,roll);else active.refresh();}
     }
+    function roomLoaded(e){
+        if(active && e.target?.matches?.(roomSelector) && !frame)frame=page.requestAnimationFrame(sync);
+    }
+    doc.addEventListener('load',roomLoaded,true);
     const observer=new page.MutationObserver(records=>{
         if(active && (!active.roll.isConnected || records.some(r=>r.type==='attributes' &&
             r.target.contains(active.dialog)) && !visible(active.dialog))){active.dispose();active=null;}
+        if(!observedDialog?.isConnected)observedDialog=null;
         if(frame)return;
-        if(records.some(r=>active?.dialog.contains(r.target) || (r.type==='attributes' && r.target.matches(selector)) || [...r.addedNodes].some(n=>
-            n.nodeType===1 && (n.matches(selector+',.tk-roll') || n.querySelector(selector+',.tk-roll'))))){
+        if(active?.roomChanged() || records.some(r=>active?.dialog.contains(r.target) || (r.type==='attributes' &&
+            (r.target.matches(selector) || (!active && observedDialog && r.target.contains(observedDialog)))) || [...r.addedNodes].some(n=>
+            n.nodeType===1 && (n.matches(selector+',.tk-roll,'+roomSelector) || n.querySelector(selector+',.tk-roll,'+roomSelector))))){
             frame=page.requestAnimationFrame(sync);
         }
     });
@@ -1058,6 +1106,7 @@ function installMeetingBridge(page) {
     sync();
     const cleanup=()=>{
         observer.disconnect();page.cancelAnimationFrame(frame);active?.dispose();active=null;
+        doc.removeEventListener('load',roomLoaded,true);
         style.remove();
         page.removeEventListener('pagehide',cleanup);
     };
