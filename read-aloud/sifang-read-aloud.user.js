@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         四方世界 · 现场商议朗读桥接
 // @namespace    aistudio-tts-base
-// @version      0.5.27
+// @version      0.5.28
 // @license      Aladdin Free Public License v9
 // @description  连接正文楼层的朗读按钮，并将现场商议发言交给配套酒馆语音插件。
 // @match        https://play.four-cornered.world/*
@@ -111,6 +111,11 @@ function readingControlCss(){return `
         margin-block-start:.25em;font-size:.72em;line-height:1.35}
     .aistudio-paragraph-state {opacity:.8}
     .aistudio-paragraph-state:empty {display:none}
+    html:not([data-tts-debug-on]) .aistudio-debug-button,html:not([data-tts-debug-on]) .aistudio-debug-view {display:none}
+    html[data-tts-debug-on] .aistudio-paragraph-state {display:none}
+    .aistudio-debug-view {padding:.55em .8em;margin:.4em 0;background:#29251f;color:#fff9eb;border-radius:.4em;
+        font-size:.88em;text-align:start;overflow-wrap:anywhere}
+    .aistudio-debug-view p,.aistudio-debug-view pre {white-space:pre-wrap;max-height:18em;overflow:auto}
     [data-aistudio-voice]:not(:has(.aistudio-paragraph-actions))::after {content:attr(data-aistudio-voice);
         font-size:.7em;opacity:.7;margin-inline-start:.5em}
 `;}
@@ -144,9 +149,11 @@ function markStoryParagraph(element,state){
     else delete element.dataset.aistudioVoice;
     const status=element.querySelector('.aistudio-paragraph-state');
     if(status && status.textContent!==(state||''))status.textContent=state||'';
+    const inspect=element.querySelector('.aistudio-paragraph-actions .aistudio-debug-button');
+    if(inspect && inspect.textContent!==(state||'配音详情'))inspect.textContent=state||'配音详情';
 }
 
-function syncParagraphActions(previous,rows,start){
+function syncParagraphActions(previous,rows,start,debug){
     const next=new Map();
     for(const [index,{element,content=element,name,text}] of rows.entries()){
         let item=previous.get(element);
@@ -158,6 +165,9 @@ function syncParagraphActions(previous,rows,start){
             box.setAttribute('role','group');
             status.textContent=element.dataset.aistudioVoice||'';
             box.append(status);
+            const inspect=doc.createElement('button');inspect.type='button';inspect.className='aistudio-debug-button';
+            inspect.textContent=element.dataset.aistudioVoice||'配音详情';inspect.title='查看本段配音详情';
+            inspect.onclick=e=>{e.stopPropagation();debug(element);};box.append(inspect);
             for(const [label,mode] of [['从本段开始读','all'],['从本段跟读','follow']]){
                 const button=doc.createElement('button');button.type='button';button.textContent=label;
                 button.onclick=event=>{event.stopPropagation();start(mode,element);};
@@ -167,6 +177,7 @@ function syncParagraphActions(previous,rows,start){
             item={box};
         }
         item.box.setAttribute('aria-label','第 '+(index+1)+' 段朗读操作');
+        if(item.name!==undefined && (item.name!==name || item.text!==text) && element.nextElementSibling?.classList.contains('aistudio-debug-view'))element.nextElementSibling.remove();
         item.name=name;item.text=text;
         next.set(element,item);
     }
@@ -187,6 +198,83 @@ function placeParagraphEnd(reading,element,end){
 }
 
 const nativeReadingEvent='aistudio-tts:story-reading:v1';
+
+// 2026-12-12 · bryan. Query on a private reply port so transcripts never ride the shared event bus.
+function readingDebugRequest(page, data) {
+    const origin=page.location.origin;
+    const target=page.document.querySelector('iframe[title="酒馆插件"]')?.contentWindow;
+    if(!target || !page.MessageChannel){
+        const bus=sameOriginTavernEvents(target || page,origin);
+        if(!bus)return Promise.resolve({enabled:false});
+        return new Promise(resolve=>{
+            const id=page.crypto.randomUUID(),type=data.type+':status';
+            const finish=value=>{page.clearTimeout(timer);bus.removeListener(type,received);resolve(value);};
+            const received=d=>{if(d?.id===id && d.state==='debug')finish({enabled:d.debug?.enabled===true,local:d.debug?.enabled===true});};
+            const timer=page.setTimeout(()=>finish({enabled:false}),2200);
+            bus.on(type,received);
+            Promise.resolve(bus.emit(data.type,{...data,id})).catch(()=>finish({enabled:false}));
+        });
+    }
+    return new Promise(resolve=>{
+        const {port1,port2}=new page.MessageChannel();
+        const finish=value=>{page.clearTimeout(timer);port1.close();port2.close();resolve(value);};
+        const timer=page.setTimeout(()=>finish({enabled:false}),2200);
+        port1.onmessage=event=>finish(event.data || {enabled:false});
+        try{target.postMessage(data,origin,[port2]);}catch{finish({enabled:false});}
+    });
+}
+
+function installDebugVisibility(page) {
+    let active=true,busy=false;
+    const doc=page.document;
+    async function refresh(){
+        if(busy || doc.hidden)return;
+        busy=true;
+        try {
+            const state=await readingDebugRequest(page,{type:nativeReadingEvent,phase:'debug-enabled'});
+            if(!active)return;
+            doc.documentElement.toggleAttribute('data-tts-debug-on',state.enabled===true);
+            if(!state.enabled)for(const view of doc.querySelectorAll('.aistudio-debug-view'))view.remove();
+        }catch{doc.documentElement.removeAttribute('data-tts-debug-on');}finally{busy=false;}
+    }
+    refresh();
+    const timer=page.setInterval(refresh,5000);
+    page.addEventListener('pagehide',()=>{active=false;page.clearInterval(timer);},{once:true});
+}
+
+async function showReadingDebug(element,data) {
+    const doc=element.ownerDocument,page=doc.defaultView;
+    const previous=element.nextElementSibling;
+    if(previous?.classList.contains('aistudio-debug-view')){previous.remove();return;}
+    // Only one expanded inspector retains a raw request. Keep it outside the source utterance.
+    for(const other of doc.querySelectorAll('.aistudio-debug-view'))other.remove();
+    const view=doc.createElement('div');
+    view.className='aistudio-debug-view';view.textContent='读取配音记录…';element.after(view);
+    const result=await readingDebugRequest(page,data);
+    if(!view.isConnected)return;
+    view.replaceChildren();
+    if(result.local){view.textContent='请在插件调试面板查看。';return;}
+    if(!result.enabled || result.error){view.textContent=result.error || '请在插件设置里开启调试。';return;}
+    for(const line of result.lines || []){
+        const text=doc.createElement('p');
+        text.textContent=[['说话人',line.speaker===''?'旁白':line.speaker],['语言',line.language],['原文',line.sourceText],['TTS 台词',line.ttsText],['当句语气',line.tone],
+            ['最终指令',line.instructions],['音色',line.voice],['参考音',line.reference],['状态',line.state]]
+            .map(([label,value])=>label+'　'+(value==null||value===''?'未记录':typeof value==='string'?value:JSON.stringify(value))).join('\n');
+        view.append(text);
+    }
+    if(!view.childNodes.length)view.textContent='当前段落没有匹配的请求记录。';
+    const raw=doc.createElement('details'),summary=doc.createElement('summary'),pre=doc.createElement('pre');
+    summary.textContent='原始日志';raw.append(summary,pre);view.append(raw);
+    let revision=0;
+    raw.ontoggle=async()=>{
+        const version=++revision;
+        if(!raw.open){pre.textContent='';return;}
+        pre.textContent='读取中…';
+        const detail=await readingDebugRequest(page,{...data,detail:true});
+        if(!raw.isConnected || !raw.open || version!==revision)return;
+        pre.textContent=detail.error || JSON.stringify(detail.records || [],null,2);
+    };
+}
 
 
 
@@ -371,6 +459,10 @@ function installStoryBridge(page) {
             c.actions=syncParagraphActions(c.actions,rows,(mode,element)=>{
                 const current=storyPieces(c.root),anchor=current.findIndex(row=>row.element===element);
                 if(anchor>=0)begin(c,mode,anchor,current);
+            },element=>{
+                const rows=storyPieces(c.root),anchor=rows.findIndex(row=>row.element===element);
+                if(anchor>=0)void showReadingDebug(element,{type:nativeReadingEvent,id:page.crypto.randomUUID(),phase:'debug',
+                    floor:Number(c.root.dataset.id),rows:rows.map(row=>row.text),anchor});
             });
             if(session?.root===root)showParagraph(session,session.visibleAnchor);
         }
@@ -626,6 +718,7 @@ function openMeetingTTS(frame, {onStatus=()=>{},readProfiles}={}) {
     },800);
     probeReceiver();
     return {
+        sessionId,
         submitRound(roundId,rows,{autoplay=true,processing='extract',archiveId,resume=false,profiles,wholeRound=false}={}){
             if(!['provided','extract'].includes(processing))throw new TypeError('不支持的商议处理方式。');
             if(typeof roundId!=='string' || !roundId || roundId.length>200 || !Array.isArray(rows) || !rows.length ||
@@ -653,15 +746,19 @@ function openMeetingTTS(frame, {onStatus=()=>{},readProfiles}={}) {
 
 // Runs on the game page, not in the tavern iframe. Only visible speech bubbles
 // under the native council dialog are used. No model requests run here.
-function councilRounds(roll) {
+function councilRounds(roll,turnStarts=new Set()) {
     const groups=[];
+    let index=0,previousSpeaker='';
     for(const line of roll.querySelectorAll('.tk-line')){
-        const speaker=line.querySelector('.tk-said > b')?.textContent.trim();
-        const text=line.querySelector('.tk-said > span')?.textContent.trim();
+        const label=line.querySelector('.tk-slip > .tk-name,.tk-note > .tk-me-stamp,.tk-said > b')?.textContent.trim();
+        const speaker=label || (line.classList.contains('cont') ? previousSpeaker : '');
+        previousSpeaker=speaker;
+        const text=Array.from(line.querySelectorAll('.tk-slip > p,.tk-note > p,.tk-said > span')).map(p=>p.textContent.trim()).filter(Boolean).join('\n');
         if(!speaker || !text)continue;
         const user=line.classList.contains('me');
-        if(user || !groups.length)groups.push({number:groups.length+1,rows:[]});
+        if(user || turnStarts.has(index) || !groups.length)groups.push({number:groups.length+1,rows:[]});
         groups.at(-1).rows.push({speaker,text,user,element:line});
+        index++;
     }
     return groups;
 }
@@ -733,8 +830,9 @@ function installMeetingBridge(page) {
     doc.head.append(style);
     let active, frame=0;
     function mount(dialog,roll){
-        let client, current, first=true, lastSignature='', sequence=0, gesture=0, linePercent=50, stopped=false, rewriting=false, sawBusy=false;
+        let client, current, first=true, lastSignature='', sequence=0, gesture=0, linePercent=50, stopped=false, rewriting=false, sawBusy=false,undoLength=0;
         const entries=new Map();
+        const turnStarts=new Set();
         const controls=doc.createElement('div');
         controls.className='aistudio-council-tts';
         controls.style.cssText='display:flex;gap:.5em;align-items:center;flex-wrap:wrap;font-size:.86em';
@@ -754,7 +852,7 @@ function installMeetingBridge(page) {
         }
         const status=doc.createElement('span');status.setAttribute('role','status');
         controls.append(mode,replay,resume,status);
-        const header=dialog.querySelector('.tk-head');
+        const header=dialog.querySelector('.tk-bar,.tk-head');
         (header||dialog).append(controls);
         function show(text){
             if(status.textContent!==text)status.textContent=text;
@@ -796,9 +894,9 @@ function installMeetingBridge(page) {
             return true;
         }
         function busy(){
-            const retry=[...dialog.querySelectorAll('button')].find(b=>b.textContent.trim()==='让他们重说');
-            return !retry || retry.disabled || Boolean(dialog.querySelector('[aria-busy="true"]')) ||
-                Boolean(dialog.querySelector('.tk-tray textarea:disabled'));
+            const retry=dialog.querySelector('.tk-foot button[title*="重说"]') ||
+                [...dialog.querySelectorAll('button')].find(b=>b.textContent.trim()==='让他们重说');
+            return Boolean(retry?.disabled || dialog.querySelector('[aria-busy="true"],.tk-tray textarea:disabled'));
         }
         function speakAtLine(){
             if(!current || !client || !current.follow)return;
@@ -823,8 +921,11 @@ function installMeetingBridge(page) {
                 show('正在准备第 '+entry.number+' 轮商议…');
             }
             const floor=doc.querySelector('article.reply[data-id]:last-of-type')?.dataset.id || '';
+            entry.archiveId='council-'+floor+'-'+entry.number;
+            entry.sessionId=client.sessionId;
+            entry.roundId=current.id;
             client.submitRound(current.id,entry.rows,{...options,processing:'extract',autoplay:!follow,
-                archiveId:'council-'+floor+'-'+entry.number,resume:restore});
+                archiveId:entry.archiveId,resume:restore});
             return true;
         }
         function addEntry(group,signature){
@@ -845,7 +946,7 @@ function installMeetingBridge(page) {
         }
         function refresh(force=false,restore=false){
             if(stopped)return;
-            const groups=councilRounds(roll),latest=groups.at(-1);
+            const groups=councilRounds(roll,turnStarts),latest=groups.at(-1);
             const working=busy();
             for(const group of groups){
                 const signature=JSON.stringify(group.rows.map(r=>[r.speaker,r.text,r.user]));
@@ -855,14 +956,38 @@ function installMeetingBridge(page) {
                 entry??=addEntry(group,signature);
                 entry.rows=group.rows;
                 // Keep our controls outside the span used to extract the original utterance.
-                const anchor=group.rows.at(-1).element.querySelector('.tk-said');
+                const anchor=group.rows.at(-1).element.querySelector('.tk-slip,.tk-said');
                 if(entry.wrap.parentElement!==anchor)anchor.append(entry.wrap);
+                for(const [i,row] of group.rows.entries()){
+                    const holder=row.element.querySelector('.tk-slip,.tk-note,.tk-said');
+                    let inspect=holder.querySelector(':scope > .aistudio-debug-button');
+                    if(!inspect){
+                        inspect=doc.createElement('button');inspect.type='button';inspect.className='aistudio-debug-button';
+                        inspect.textContent='配音详情';holder.append(inspect);
+                    }
+                    inspect.onclick=e=>{
+                        e.stopPropagation();
+                        const floor=doc.querySelector('article.reply[data-id]:last-of-type')?.dataset.id || '';
+                        void showReadingDebug(row.element,{type:'aistudio-tts:live-meeting:v1',phase:'debug',anchor:i,
+                            sessionId:entry.sessionId || page.crypto.randomUUID(),roundId:entry.roundId || 'round-'+entry.number,
+                            archiveId:entry.archiveId || 'council-'+floor+'-'+entry.number,
+                            rows:entry.rows.map(({speaker,text})=>({speaker,text}))});
+                    };
+                }
                 if(current?.entry===entry)current.rows=entry.rows;
             }
             for(const [number,entry] of entries)if(number>groups.length){entry.wrap.remove();entries.delete(number);}
             if(current && entries.get(current.entry.number)!==current.entry)cancel();
             const entry=latest && entries.get(latest.number);
             const signature=entry ? entry.number+'-'+entry.signature : '';
+            if(undoLength){
+                const length=groups.reduce((n,g)=>n+g.rows.length,0);
+                if(length<undoLength){
+                    for(const at of turnStarts)if(at>=length)turnStarts.delete(at);
+                    lastSignature=signature;undoLength=0;
+                }
+                return;
+            }
             if(first){first=false;if(!working)lastSignature=signature;}
             if(working){if(rewriting)sawBusy=true;return;}
             if(!entry || mode.value==='off' || current?.manual)return;
@@ -877,12 +1002,24 @@ function installMeetingBridge(page) {
         resume.onclick=()=>{cancel();if(mode.value==='off')mode.value='auto';refresh(true,true);};
         function restart(e){
             const b=e.target.closest?.('button');
-            if(!b || !['让他们重说','放弃这段商议'].includes(b.textContent.trim()))return;
-            if(b.disabled)return;
+            if(!b || b.disabled)return;
+            if(b.closest('.tk-foot') && b.title.includes('撤回')){
+                undoLength=councilRounds(roll,turnStarts).reduce((n,g)=>n+g.rows.length,0);
+                cancel();return;
+            }
+            undoLength=0;
+            if(b.closest('.tk-foot') && /接着|先说/.test(b.textContent)){
+                const count=councilRounds(roll,turnStarts).reduce((n,g)=>n+g.rows.length,0);
+                if(count)turnStarts.add(count);
+                return;
+            }
+            const retry=b.textContent.trim()==='让他们重说' || b.title.includes('重说');
+            const discard=b.textContent.trim()==='放弃这段商议' || b.title.includes('放弃');
+            if(!retry && !discard)return;
             cancel();
             // A rewritten round can have identical text. Wait for a fresh
             // native response before allowing it to play again.
-            rewriting=b.textContent.trim()==='让他们重说';sawBusy=false;
+            rewriting=retry;sawBusy=false;
         }
         function gestureStart(e){
             if(!e.isTrusted || (e.type==='keydown'&&!['ArrowUp','ArrowDown','PageUp','PageDown',' ','Home','End'].includes(e.key)))return;
@@ -896,6 +1033,7 @@ function installMeetingBridge(page) {
         return {dialog,roll,refresh,dispose(){
             stopped=true;cancel();controls.remove();dialog.removeEventListener('click',restart,true);
             for(const entry of entries.values())entry.wrap.remove();entries.clear();
+            for(const control of roll.querySelectorAll('.aistudio-debug-button,.aistudio-debug-view'))control.remove();
             for(const name of inputs)roll.removeEventListener(name,gestureStart,true);
             roll.removeEventListener('scroll',scroll);
         }};
@@ -927,6 +1065,7 @@ function installMeetingBridge(page) {
     return cleanup;
 }
 
+installDebugVisibility(window);
 installMeetingBridge(window);
 installStoryBridge(window);
 })();
