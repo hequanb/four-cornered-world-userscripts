@@ -48,8 +48,18 @@ async function run(){
   inspect.click();
   await until(()=>q('.aistudio-debug-view')?.textContent.includes('这是最终指令'),'详情缺少实际演绎指令');
   check(window.details.at(-1).anchor===0 && window.details.at(-1).rows.length===2,'详情关联到了错误的台词');
+  check(!window.details.some(d=>d.detail),'打开气泡就加载了详细数据');
   q('.aistudio-debug-view details').open=true;
-  await until(()=>q('.aistudio-debug-view pre')?.textContent.includes('RAW_MODEL_TEXT'),'未按需读取原始请求');
+  await until(()=>q('.aistudio-debug-view pre')?.textContent.includes('RAW_TTS_REQUEST'),'默认没有单独加载最新请求');
+  const picker=q('.aistudio-debug-view select');check(picker?.options.length===3,'没有提供跨步骤与重试的选择器');
+  picker.value='21';picker.dispatchEvent(new Event('change'));
+  await until(()=>q('.aistudio-debug-view pre')?.textContent.includes('RAW_MODEL_TEXT'),'未按需读取所选模型请求');
+  check(!q('.aistudio-debug-view pre').textContent.includes('RAW_TTS_REQUEST'),'保留了上一份详细原文');
+  picker.value='18';picker.dispatchEvent(new Event('change'));
+  await until(()=>q('.aistudio-debug-view pre')?.textContent.includes('RAW_PARSE_ERROR'),'无法查看之前失败的尝试');
+  check(window.details.filter(d=>d.detail).map(d=>d.requestId).join(',')==='24,21,18','批量拉取了原始请求');
+  q('.aistudio-debug-view details').open=false;
+  await until(()=>q('.aistudio-debug-view pre').textContent==='','收起后仍占用原文');
   check(window.rounds.length===2,'查看详情意外触发合成');
   q('article .aistudio-debug-button').click();
   await until(()=>window.details.at(-1).floor===4,'正文详情未关联楼层');
@@ -72,7 +82,14 @@ window.addEventListener('message',e=>{
  if(e.origin!==location.origin)return;
  const d=e.data;
  if(d.phase==='debug-enabled')e.ports[0].postMessage({enabled:true});
- if(d.phase==='debug'){parent.details.push(d);e.ports[0].postMessage({enabled:true,lines:[{instructions:'这是最终指令'}],records:d.detail?['RAW_MODEL_TEXT']:[]});}
+ if(d.phase==='debug'){
+   parent.details.push(d);
+   const ops=[{id:24,stage:'tts.api',state:'response'},{id:21,stage:'llm.meeting',state:'parsed'},{id:18,stage:'llm.meeting',state:'error'}];
+   const raw={24:'RAW_TTS_REQUEST',21:'RAW_MODEL_TEXT',18:'RAW_PARSE_ERROR'};
+   const selectedRequestId=d.detail && ops.find(op=>op.id===d.requestId)?.id || null;
+   const records=ops.map(op=>op.id===selectedRequestId?{...op,events:[raw[op.id]]}:op);
+   e.ports[0].postMessage({enabled:true,lines:[{instructions:'这是最终指令'}],records,selectedRequestId});
+ }
  if(d.phase==='probe')e.source.postMessage({type:d.type+':status',sessionId:d.sessionId,state:'ready',processingModes:['extract'],actorPath:''},e.origin);
  if(d.phase==='round')parent.rounds.push(d);
 });

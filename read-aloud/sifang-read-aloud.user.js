@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         四方世界 · 现场商议朗读桥接
 // @namespace    aistudio-tts-base
-// @version      0.5.29
+// @version      0.5.30
 // @license      Aladdin Free Public License v9
 // @description  连接正文楼层的朗读按钮，并将现场商议发言交给配套酒馆语音插件。
 // @match        https://play.four-cornered.world/*
@@ -263,17 +263,39 @@ async function showReadingDebug(element,data) {
         view.append(text);
     }
     if(!view.childNodes.length)view.textContent='当前段落没有匹配的请求记录。';
+    const records=(result.records || []).filter(item=>Number.isSafeInteger(item.id) && item.id>0);
+    if(!records.length)return;
     const raw=doc.createElement('details'),summary=doc.createElement('summary'),pre=doc.createElement('pre');
-    summary.textContent='原始日志';raw.append(summary,pre);view.append(raw);
-    let revision=0;
-    raw.ontoggle=async()=>{
-        const version=++revision;
+    const label=doc.createElement('label'),picker=doc.createElement('select');
+    summary.textContent='原始日志';label.textContent='选择请求 ';
+    for(const item of records){
+        const option=doc.createElement('option');option.value=String(item.id);
+        option.textContent='#'+item.id+' · '+item.stage+' · '+item.state;
+        picker.append(option);
+    }
+    label.append(picker);raw.append(summary,label,pre);view.append(raw);
+    let revision=0,loading=false;
+    async function load(){
+        revision++;
         if(!raw.open){pre.textContent='';return;}
         pre.textContent='读取中…';
-        const detail=await readingDebugRequest(page,{...data,detail:true});
-        if(!raw.isConnected || !raw.open || version!==revision)return;
-        pre.textContent=detail.error || JSON.stringify(detail.records || [],null,2);
-    };
+        if(loading)return;
+        loading=true;
+        try{
+            // If the selection changes in flight, only read the last choice when the current read finishes.
+            while(raw.open && raw.isConnected){
+                const version=revision,requestId=Number(picker.value);
+                const detail=await readingDebugRequest(page,{...data,detail:true,requestId});
+                if(!raw.isConnected || !raw.open)return;
+                if(version!==revision)continue;
+                const record=detail.selectedRequestId===requestId && detail.records?.find(item=>item.id===requestId && Array.isArray(item.events));
+                pre.textContent=detail.error || (record?JSON.stringify(record,null,2):'当前请求已不可用。');
+                return;
+            }
+        }catch(e){if(raw.isConnected && raw.open)pre.textContent=String(e.message);}
+        finally{loading=false;}
+    }
+    raw.ontoggle=load;picker.onchange=load;
 }
 
 
