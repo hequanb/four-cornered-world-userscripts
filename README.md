@@ -13,4 +13,4 @@
 
 ## 阅读与朗读
 
-[现场商议朗读桥接](read-aloud/) 单独存放，内含安装说明。
+[安装正文与商议朗读桥接 0.5.33](https://raw.githubusercontent.com/hequanb/four-cornered-world-userscripts/main/read-aloud/sifang-read-aloud.user.js) · [查看使用说明](read-aloud/)
