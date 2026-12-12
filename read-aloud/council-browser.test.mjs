@@ -14,7 +14,7 @@ const game=`<!doctype html><meta charset="utf-8">
 <div role="dialog" aria-label="小队商议"><header class="tk-bar"></header>
 <div class="tk-roll"><div class="tk-line"><div class="tk-slip"><b class="tk-name">巡夜人</b><p>早安。</p></div></div></div>
 <div class="tk-tray"><textarea></textarea><div class="tk-foot"><button title="让他们把上一轮重说一遍">再重说</button>
-<button title="不插话，让他们顺着议题接着商量">續接着聊</button></div></div></div>
+<button title="不插话，让他们顺着议题接着商量">續接着聊</button><button title="撤回上轮">撤回上轮</button></div></div></div>
 <iframe title="酒馆插件" src="/receiver"></iframe>
 <script>
 window.rounds=[];window.details=[];
@@ -88,6 +88,33 @@ async function run(){
   old.innerHTML='<div class="tk-said"><b>旧版角色</b><span>旧版台词</span></div>';
   await until(()=>old.querySelector('.aistudio-debug-button'),'旧版气泡回归');
   await until(()=>!q('.aistudio-debug-view'),'商议重写后遗留旧发言的详情');
+  const beforeRetry=window.rounds.length;
+  const last=roll.querySelector('.tk-line:last-child');
+  retry.click();
+  retry.disabled=true;
+  last.querySelector('.tk-slip > p').replaceWith(last.querySelector('.tk-slip > p').cloneNode(true));
+  retry.disabled=false;
+  await until(()=>window.rounds.length===beforeRetry+1,'同一帧内完成的同文重说未提交');
+  check(window.rounds.at(-1).rows.map(r=>r.speaker+'/'+r.text).join('|')==='何/谁？|信使/是我。','同文重说丢失玩家发言或混入历史');
+  retry.click();retry.disabled=true;await wait(80);retry.disabled=false;await wait(80);
+  check(window.rounds.length===beforeRetry+1,'只有忙碌开关、没有新发言时重播了旧轮');
+  q('button[title*="顺着"]').click();
+  const npcMarkup='<div class="tk-line"><div class="tk-slip"><b class="tk-name">信使</b><p>是我。</p></div></div>';
+  roll.insertAdjacentHTML('beforeend',npcMarkup+npcMarkup);
+  await until(()=>window.rounds.length===beforeRetry+2,'两轮 NPC 说相同台词时未识别续聊');
+  check(window.rounds.at(-1).rows.length===2,'NPC 单独续聊时重复了玩家上一轮的台词');
+  retry.click();roll.lastElementChild.remove();await wait(80);
+  check(window.rounds.length===beforeRetry+2,'重说时部分旧发言暂留却被当作新答复');
+  roll.lastElementChild.remove();await wait(80);
+  check(window.rounds.length===beforeRetry+2,'重说时移除末轮却播放了前一轮');
+  roll.insertAdjacentHTML('beforeend',npcMarkup);
+  await until(()=>window.rounds.length===beforeRetry+3,'末轮重说后没有提交新气泡');
+  check(window.rounds.at(-1).rows.length===1,'重说时包含了前一轮');
+  q('button[title="撤回上轮"]').click();roll.lastElementChild.remove();await wait(80);
+  check(window.rounds.length===beforeRetry+3 && !q('[aria-label="朗读第 4 轮商议"]'),'撤回 NPC 轮后重播历史或残留回放控件');
+  q('button[title*="顺着"]').click();roll.insertAdjacentHTML('beforeend',npcMarkup);
+  await until(()=>window.rounds.length===beforeRetry+4,'撤回后重新续聊相同台词未派发');
+  check(window.rounds.at(-1).archiveId.endsWith('-4') && window.rounds.at(-1).rows.length===1,'撤回后的新轮编号或发言范围错误');
   document.body.dataset.result='pass';
 }
 window.addEventListener('load',()=>{const s=document.createElement('script');s.src='/bridge.js';s.onload=()=>run().catch(err=>{document.body.dataset.result='fail: '+err.message});document.head.append(s)});

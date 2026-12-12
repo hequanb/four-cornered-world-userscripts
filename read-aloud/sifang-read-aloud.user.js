@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         四方世界 · 现场商议朗读桥接
 // @namespace    aistudio-tts-base
-// @version      0.5.31
+// @version      0.5.32
 // @license      Aladdin Free Public License v9
 // @description  连接正文楼层的朗读按钮，并将现场商议发言交给配套酒馆语音插件。
 // @match        https://play.four-cornered.world/*
@@ -636,7 +636,7 @@ function openMeetingTTS(frame, {onStatus=()=>{},readProfiles}={}) {
     if(!target || target===page)throw new Error('酒馆插件页面尚未就绪。');
     const type='aistudio-tts:live-meeting:v1', sessionId=page.crypto.randomUUID();
     const pending=[];
-    let ready=false,closed=false;
+    let ready=false,closed=false,probe=0,attempts=0;
     let supported=[];
     let canResume=false;
     let canMix=false;
@@ -709,7 +709,7 @@ function openMeetingTTS(frame, {onStatus=()=>{},readProfiles}={}) {
             canResume=data.resume===true;
             canMix=data.wholeRound===true;
             profilePath=typeof data.actorPath==='string'?data.actorPath:null;
-            page.clearInterval(probe);
+            page.clearTimeout(probe);
             report();
             if(closed)return;
             ready=true;
@@ -736,26 +736,23 @@ function openMeetingTTS(frame, {onStatus=()=>{},readProfiles}={}) {
         closed=true;
         if(ready)send('close');
         pending.length=0;
-        page.clearInterval(probe);
+        page.clearTimeout(probe);
         bus?.removeListener(type+':status',fromBus);
         page.removeEventListener('message',fromWindow);
         page.removeEventListener('pagehide',close);
     }
     page.addEventListener('message',fromWindow);
     page.addEventListener('pagehide',close);
-    let attempts=0;
     function probeReceiver(){
+        if(closed || ready)return;
         discoverBus();
         const probeData={type,sessionId,phase:'probe'};
         if(bus)emitOnBus(probeData);
         if(!bus || attempts>0)target.postMessage(probeData,origin);
+        attempts++;
+        if(attempts===12)onStatus('waiting','等待酒馆语音插件就绪，连接后将继续朗读。');
+        probe=page.setTimeout(probeReceiver,attempts<12?800:4000);
     }
-    const probe=page.setInterval(()=>{
-        if(++attempts>=12){
-            close();onStatus('unavailable','酒馆语音插件没有回应。请在「扩展与插件」确认它显示运行中，再点「朗读本轮」。');return;
-        }
-        probeReceiver();
-    },800);
     probeReceiver();
     return {
         sessionId,
@@ -786,6 +783,7 @@ function openMeetingTTS(frame, {onStatus=()=>{},readProfiles}={}) {
 
 // Runs on the game page, not in the tavern iframe. Only visible speech bubbles
 // under the native council dialog are used. No model requests run here.
+const councilSpeechSelector='.tk-slip > p,.tk-note > p,.tk-said > span';
 function councilRounds(roll,turnStarts=new Set()) {
     const groups=[];
     let index=0,previousSpeaker='';
@@ -793,7 +791,7 @@ function councilRounds(roll,turnStarts=new Set()) {
         const label=line.querySelector('.tk-slip > .tk-name,.tk-note > .tk-me-stamp,.tk-said > b')?.textContent.trim();
         const speaker=label || (line.classList.contains('cont') ? previousSpeaker : '');
         previousSpeaker=speaker;
-        const text=Array.from(line.querySelectorAll('.tk-slip > p,.tk-note > p,.tk-said > span')).map(p=>p.textContent.trim()).filter(Boolean).join('\n');
+        const text=Array.from(line.querySelectorAll(councilSpeechSelector)).map(p=>p.textContent.trim()).filter(Boolean).join('\n');
         if(!speaker || !text)continue;
         const user=line.classList.contains('me');
         if(user || turnStarts.has(index) || !groups.length)groups.push({number:groups.length+1,rows:[]});
@@ -873,7 +871,7 @@ function installMeetingBridge(page) {
     let active, observedDialog, frame=0;
     function mount(dialog,roll){
         let connectedRoom,connectedDocument,waitingReplay;
-        let client, current, first=true, lastSignature='', sequence=0, gesture=0, linePercent=50, stopped=false, rewriting=false, sawBusy=false,undoLength=0;
+        let client, current, first=true, lastSignature='', sequence=0, gesture=0, linePercent=50, stopped=false, retryRound,undoLength=0;
         const entries=new Map();
         const turnStarts=new Set();
         const marks=rememberedTurns.get(roll);
@@ -934,6 +932,7 @@ function installMeetingBridge(page) {
             connectedRoom=room;
             client=openMeetingTTS(room,{readProfiles:(rows,path)=>councilSpeakerProfiles(room,rows,path),onStatus(state,message,options){
                 if(state==='ready'){connectedDocument=room.contentDocument;linePercent=options.line||50;show('现场朗读已连接');}
+                else if(state==='waiting')show(message);
                 else if(state==='extracting' && current?.id===options.roundId)show(message);
                 else if(state==='round-error' && current?.id===options.roundId){show(message);endManual();}
                 else if(state==='playing' && current?.id===options.roundId)show(current.whole?'正在播放整轮商议':'正在读 · '+current.rows[options.anchor].speaker);
@@ -967,7 +966,7 @@ function installMeetingBridge(page) {
         function submit(entry,manual=false,restore=false){
             if(!connect()){
                 if(manual){
-                    waitingReplay={entry,restore};
+                    waitingReplay={entry,manual,restore};
                     if(entry.note.textContent!=='等待酒馆语音插件')entry.note.textContent='等待酒馆语音插件';
                 }
                 return false;
@@ -1012,13 +1011,23 @@ function installMeetingBridge(page) {
             entry.wrap.remove();
             entries.delete(entry.number);
         }
+        function npcSpeech(group){
+            const speech=new Map();
+            for(const row of group.rows){
+                if(row.user)continue;
+                for(const p of row.element.querySelectorAll(councilSpeechSelector)){
+                    speech.set(p.firstChild || p,JSON.stringify([row.speaker,p.textContent.trim()]));
+                }
+            }
+            return speech;
+        }
         function refresh(force=false,restore=false){
             if(stopped)return;
             if(roomChanged()){
                 // A replacement before the handshake never received its queued round.
-                const unsent=!connectedDocument && current;
+                const unsent=!connectedDocument && current && {entry:current.entry,manual:current.manual,restore:current.restore};
                 cancel('语音插件已重启。');
-                if(unsent?.manual)waitingReplay={entry:unsent.entry,restore:unsent.restore};
+                if(unsent?.manual || unsent?.restore)waitingReplay=unsent;
                 else if(unsent)lastSignature='';
             }
             const groups=councilRounds(roll,turnStarts),latest=groups.at(-1);
@@ -1057,8 +1066,11 @@ function installMeetingBridge(page) {
             for(const [number,entry] of entries)if(number>groups.length)removeEntry(entry);
             if(current && entries.get(current.entry.number)!==current.entry)cancel();
             if(waitingReplay){
-                const {entry,restore}=waitingReplay;
-                if(entries.get(entry.number)===entry){submit(entry,true,restore);return;}
+                const {entry,manual,restore}=waitingReplay;
+                if(entries.get(entry.number)===entry){
+                    if(submit(entry,manual,restore) && !manual)lastSignature=entry.number+'-'+entry.signature;
+                    return;
+                }
                 waitingReplay=null;
             }
             const entry=latest && entries.get(latest.number);
@@ -1072,11 +1084,21 @@ function installMeetingBridge(page) {
                 return;
             }
             if(first){first=false;if(!working)lastSignature=signature;}
-            if(working){if(rewriting)sawBusy=true;return;}
+            if(working)return;
             if(!entry || mode.value==='off' || current?.manual)return;
-            if(rewriting && (sawBusy || signature!==lastSignature)){force=true;rewriting=false;sawBusy=false;}
+            if(retryRound && !force){
+                if(entry.number<retryRound.number)return;
+                // Old lines can disappear one by one. Only new NPC speech completes a retry.
+                if(entry.number===retryRound.number &&
+                    [...npcSpeech(entry)].every(([node,words])=>retryRound.speech.get(node)===words))return;
+                force=true;
+            }
             if(!force && lastSignature===signature)return;
-            if(!submit(entry,false,restore))return;
+            retryRound=null;
+            if(!submit(entry,false,restore)){
+                if(force)waitingReplay={entry,manual:false,restore};
+                return;
+            }
             lastSignature=signature;
             if(force && !restore)speakAtLine();
         }
@@ -1087,11 +1109,13 @@ function installMeetingBridge(page) {
             const b=e.target.closest?.('button');
             if(!b || b.disabled)return;
             if(b.closest('.tk-foot') && b.title.includes('撤回')){
+                retryRound=null;
                 undoLength=councilRounds(roll,turnStarts).reduce((n,g)=>n+g.rows.length,0);
                 cancel();return;
             }
             undoLength=0;
             if(b.closest('.tk-foot') && /接着|先说/.test(b.textContent)){
+                retryRound=null;
                 const count=councilRounds(roll,turnStarts).reduce((n,g)=>n+g.rows.length,0);
                 if(count)turnStarts.add(count);
                 return;
@@ -1100,9 +1124,8 @@ function installMeetingBridge(page) {
             const discard=b.textContent.trim()==='放弃这段商议' || b.title.includes('放弃');
             if(!retry && !discard)return;
             cancel();
-            // A rewritten round can have identical text. Wait for a fresh
-            // native response before allowing it to play again.
-            rewriting=retry;sawBusy=false;
+            const target=retry && councilRounds(roll,turnStarts).at(-1);
+            retryRound=target && {number:target.number,speech:npcSpeech(target)};
         }
         function gestureStart(e){
             if(!e.isTrusted || (e.type==='keydown'&&!['ArrowUp','ArrowDown','PageUp','PageDown',' ','Home','End'].includes(e.key)))return;
