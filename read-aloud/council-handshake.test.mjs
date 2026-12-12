@@ -13,7 +13,15 @@ const chrome=[process.env.CHROME,'C:/Program Files/Google/Chrome/Application/chr
 const receiver=`<!doctype html><script>
 addEventListener('message',event=>{
     const d=event.data;
-    if(event.origin!==location.origin || d.type!=='aistudio-tts:live-meeting:v1' || d.phase.startsWith('debug'))return;
+    if(event.origin!==location.origin || !d?.phase || d.phase.startsWith('debug'))return;
+    if(d.type==='aistudio-tts:story-reading:v1'){
+        parent.traffic.push(d);
+        if(d.phase==='probe' && parent.response==='ready'){
+            event.source.postMessage({type:d.type+':status',id:d.id,message:'ready',startAtAnchor:true},event.origin);
+        }
+        return;
+    }
+    if(d.type!=='aistudio-tts:live-meeting:v1')return;
     parent.traffic.push(d);
     if(d.phase==='probe' && parent.response){
         event.source.postMessage({type:d.type+':status',sessionId:d.sessionId,state:parent.response,
@@ -31,6 +39,51 @@ async function exercise(scenario){
         check(condition(),message);
     }
     const phases=phase=>window.traffic.filter(packet=>packet.phase===phase);
+    if(scenario.startsWith('story-')){
+        const floor=document.querySelector('article.reply');
+        const click=(selector,label)=>{
+            const button=[...floor.querySelectorAll(selector+' button')].find(b=>b.textContent===label && !b.hidden);
+            check(button,'未找到可用按钮 '+label);
+            button.click();
+        };
+        const toolbar=label=>click('.aistudio-native-reading',label);
+        if(scenario==='story-markdown'){
+            window.response='ready';
+            floor.innerHTML='<blockquote class="md-quote"><p>风起。</p><p>雨落。</p></blockquote>'+
+                '<ol class="md-list"><li>上楼。</li><li>敲门。</li></ol><ul class="md-list"><li>等候。</li></ul>';
+            await until(()=>floor.querySelectorAll('.aistudio-paragraph-actions').length===5,'引用和列表没有逐行定位');
+            click('ol li:last-child','从本段跟读');
+            await until(()=>phases('open').length,'列表无法开始跟读');
+            const request=phases('open')[0];
+            check(request.mode==='follow' && request.anchor===3 && request.rows.join('/')==='风起。/雨落。/上楼。/敲门。/等候。' &&
+                request.formats.join('/')==='quote/quote/ol/ol/ul','引用或列表朗读定位错误');
+            return;
+        }
+        click('p:last-child','从本段开始读');
+        await until(()=>phases('probe').length,'从本段开始读没有发起连接');
+        await wait(5500);
+        check(!phases('open').length,'插件就绪前就提交了正文');
+        if(scenario==='story-stop')toolbar('停止');
+        if(scenario==='story-swipe')floor.dataset.id='9';
+        if(scenario==='story-late'){
+            window.response='ready';
+            await until(()=>phases('open').length,'插件迟到后丢失正文请求');
+            await wait(4500);
+            const opens=phases('open');
+            check(opens.length===1 && opens[0].floor===4 && opens[0].mode==='all' && opens[0].anchor===1 &&
+                opens[0].rows.join('/')==='第一段。/第二段。','没有保留原楼层和起始段，或重复提交');
+            return;
+        }
+        await wait(100);
+        const probes=phases('probe').length;
+        window.response='ready';
+        await wait(5000);
+        check(phases('probe').length===probes && !phases('open').length,'停止或换楼后仍然尝试朗读旧正文');
+        toolbar('播放已存录音');
+        await until(()=>phases('open').length,'无法发起新的存档回放');
+        check(phases('open')[0].mode==='stored' && phases('open')[0].floor===Number(floor.dataset.id),'回放错楼或改成重新生成');
+        return;
+    }
     const first=()=>document.querySelector('[aria-label="朗读第 1 轮商议"]');
     const nextRound=()=>{
         document.querySelector('.tk-roll').insertAdjacentHTML('beforeend',
@@ -97,6 +150,7 @@ async function exercise(scenario){
 }
 
 const game=`<!doctype html><meta charset="utf-8">
+<article class="reply" data-id="4"><p class="prose">第一段。</p><p class="prose">第二段。</p></article>
 <div role="dialog" aria-label="小队商议"><header class="tk-bar"></header><div class="tk-roll">
 <div class="tk-line"><div class="tk-slip"><b class="tk-name">甲</b><p>最初的话</p></div></div>
 <div class="tk-line me"><div class="tk-note"><span class="tk-me-stamp">我</span><p>旧问题</p></div></div>
@@ -113,7 +167,7 @@ addEventListener('load',()=>{
 });
 </script>`;
 
-test('council receiver handshake', {skip:chrome?false:'Set CHROME to a Chromium executable'},async t=>{
+test('story and council receiver handshake', {skip:chrome?false:'Set CHROME to a Chromium executable'},async t=>{
     const script=await readFile(new URL('sifang-read-aloud.user.js',import.meta.url),'utf8');
     const server=createServer((req,res)=>{
         const js=req.url==='/bridge.js';
@@ -122,7 +176,7 @@ test('council receiver handshake', {skip:chrome?false:'Set CHROME to a Chromium 
     });
     await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
     try{
-        for(const scenario of ['late','replacement','resume','refusal','cancel']){
+        for(const scenario of ['late','replacement','resume','refusal','cancel','story-late','story-stop','story-swipe','story-markdown']){
             await t.test(scenario,async()=>{
                 const profile=await mkdtemp(join(tmpdir(),'council-handshake-'));
                 try{

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         四方世界 · 现场商议朗读桥接
 // @namespace    aistudio-tts-base
-// @version      0.5.32
+// @version      0.5.33
 // @license      Aladdin Free Public License v9
 // @description  连接正文楼层的朗读按钮，并将现场商议发言交给配套酒馆语音插件。
 // @match        https://play.four-cornered.world/*
@@ -137,11 +137,21 @@ function storyPieces(floor) {
             const line=child.querySelector(':scope > .line > .lt');
             if(line) pieces.push({name:speaker,text:storyText(line),element:child,content:line});
         }else if(child.matches(proseSelector)){
-            const content=child.matches("ul,ol") ? child.querySelector(":scope > li:last-child") : child;
-            if(content)pieces.push({name:'',text:storyText(child),element:child,content});
+            // The game groups adjacent Markdown lines into a single block.
+            const lines=child.querySelectorAll(':scope > p,:scope > li');
+            if(lines.length && child.matches('blockquote.md-quote,ol.md-list,ul.md-list')){
+                const format=child.matches('blockquote')?'quote':child.localName;
+                for(const element of lines)pieces.push({name:'',text:storyText(element),element,format});
+            }else{
+                pieces.push({name:'',text:storyText(child),element:child});
+            }
         }
     }
     return pieces.filter(p=>p.text);
+}
+
+function storyRequestRows(rows){
+    return {rows:rows.map(row=>row.text),formats:rows.map(row=>row.format || '')};
 }
 
 function markStoryParagraph(element,state){
@@ -316,7 +326,7 @@ async function showReadingDebug(element,data) {
 // Negotiate once per click. Only probes may travel on both transports.
 function connectStoryReader(page,getTarget,type,onStatus,onError){
     const origin=page.location.origin,id=page.crypto.randomUUID(),statusType=type+':status';
-    let target=null,bus=null,channel='',closed=false,attempts=0;
+    let target=null,bus=null,channel='',closed=false,attempts=0,timer;
     const fromBus=data=>queueMicrotask(()=>accept(data,'tavern'));
     function fromWindow(e){
         if(target && e.source===target && e.origin===origin)accept(e.data,'window');
@@ -324,15 +334,15 @@ function connectStoryReader(page,getTarget,type,onStatus,onError){
     function accept(data,incoming){
         if(closed || data?.type!==statusType || data.id!==id)return;
         if(data.message==='ready'){
-            if(channel)return;
+            if(channel || target!==getTarget())return;
             channel=incoming;
-            page.clearInterval(timer);
+            page.clearTimeout(timer);
         }else if(channel!==incoming)return;
         onStatus(data);
     }
     function detach(){
         closed=true;
-        page.clearInterval(timer);
+        page.clearTimeout(timer);
         page.removeEventListener('message',fromWindow);
         bus?.removeListener(statusType,fromBus);
     }
@@ -350,11 +360,8 @@ function connectStoryReader(page,getTarget,type,onStatus,onError){
     }
     function probe(){
         if(channel || closed)return;
-        if(++attempts>8){
-            detach();
-            onError('未连接到正文朗读。请确认语音插件和油猴桥接均已更新并启用，刷新游戏后重试。');
-            return;
-        }
+        // Keep the selected paragraph pending across slow plugin startup.
+        if(++attempts===9)onStatus({waiting:true,message:'等待语音插件连接，连接后将自动朗读。请检查插件是否已启用，或点「停止」取消。'});
         target=getTarget();
         const events=sameOriginTavernEvents(target,origin);
         if(events!==bus){
@@ -365,12 +372,12 @@ function connectStoryReader(page,getTarget,type,onStatus,onError){
         const data={type,id,phase:'probe'};
         if(bus)transmit('tavern',data);
         if(target)transmit('window',data);
+        timer=page.setTimeout(probe,attempts<=8?600:4000);
     }
     function send(phase,fields={}){
         if(!closed && channel)transmit(channel,{type,id,phase,...fields});
     }
     page.addEventListener('message',fromWindow);
-    const timer=page.setInterval(probe,600);
     probe();
     return {send,close(switching=false){if(!closed){send('close',switching?{switching:true}:{});detach();}}};
 }
@@ -432,10 +439,11 @@ function installStoryBridge(page) {
             }
             s.opened=true;
             s.anchor=s.startAnchor??(s.mode==='follow'?atLine(s,true):0);
-            s.connection.send('open',{mode:s.mode,floor:Number(s.floorId),rows:s.rows.map(r=>r.text),anchor:s.anchor,paragraphMarks:true});
+            s.connection.send('open',{mode:s.mode,floor:Number(s.floorId),...storyRequestRows(s.rows),anchor:s.anchor,paragraphMarks:true});
             return;
         }
         s.status.textContent=data.message || '';
+        if(data.waiting)return;
         s.play.hidden=!String(data.message).includes('点「播放」');
         showParagraph(s,data.anchor??s.visibleAnchor);
         if(!s.mark){s.stop.hidden=true;s.opened=false;}
@@ -502,7 +510,7 @@ function installStoryBridge(page) {
             },element=>{
                 const rows=storyPieces(c.root),anchor=rows.findIndex(row=>row.element===element);
                 if(anchor>=0)void showReadingDebug(element,{type:nativeReadingEvent,id:page.crypto.randomUUID(),phase:'debug',
-                    floor:Number(c.root.dataset.id),rows:rows.map(row=>row.text),anchor});
+                    floor:Number(c.root.dataset.id),...storyRequestRows(rows),anchor});
             });
             if(session?.root===root)showParagraph(session,session.visibleAnchor);
         }

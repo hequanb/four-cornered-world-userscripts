@@ -1,6 +1,8 @@
 # 四方世界现场商议朗读
 
-[用 Tampermonkey 安装现场商议朗读桥接 0.5.32（开发版）](https://raw.githubusercontent.com/hequanb/four-cornered-world-userscripts/codex/dev-council-reader/read-aloud/sifang-read-aloud.user.js)。在游玩四方世界的浏览器中打开链接，确认安装或更新，再刷新游戏。
+[用 Tampermonkey 安装正文与商议朗读桥接 0.5.33（开发版）](https://raw.githubusercontent.com/hequanb/four-cornered-world-userscripts/codex/dev-council-reader/read-aloud/sifang-read-aloud.user.js)。在游玩四方世界的浏览器中打开链接，确认安装或更新，再刷新游戏。
+
+正文点「朗读本楼」、段落起读、跟读或「播放已存录音」后，如果插件尚在加载，脚本会保留本次选择。点「停止」、更换回复或退出页面会取消等待。多行引用和列表按行定位，请搭配 Tavern Audio Speaker 0.5.69-dev.5 或更新版本。新正文定稿后的自动朗读由插件的「朗读 → 正文跟读」控制。
 
 进入「小队商议 → 入席商议」。看到「朗读本轮」说明脚本已在这个页面运行。如果安装链接只显示代码，可在 Tampermonkey 的「管理面板 → 实用工具」用链接导入，再检查脚本是否已启用并获准在游戏站点运行。若页面已有「朗读本轮」却一直提示等待连接，请到游戏插件列表检查 Tavern Audio Speaker 是否已启用、是否开启了「接收现场商议发言」。
 
